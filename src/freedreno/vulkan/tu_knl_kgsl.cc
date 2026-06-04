@@ -1876,8 +1876,15 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
    /* preemption is always supported on kgsl */
    device->has_preemption = true;
 
-   /* KGSL doesn't allow writing the perf counter selector as the expectation is to use the uAPI provided for this. */
-   device->is_perf_cntr_selectable = false;
+   /* EXPERIMENTAL: force-enable perf counter selection on KGSL.
+    *
+    * Original code disabled this because KGSL expects perf counter management
+    * through its kernel UAPI rather than direct selector-register writes.
+    *
+    * This is only for testing whether VK_KHR_performance_query/perfcraw can be
+    * exposed and whether later command submission fails with EPERM/EINVAL.
+    */
+   device->is_perf_cntr_selectable = true;
 
    device->ubwc_config.highest_bank_bit = highest_bank_bit;
 

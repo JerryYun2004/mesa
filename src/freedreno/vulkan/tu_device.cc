@@ -1797,8 +1797,14 @@ tu_physical_device_init(struct tu_physical_device *device,
 
    device->vk.pipeline_cache_import_ops = cache_import_ops;
 
-   /* gen8 and onwards must use kernel UAPI for perfcntr management */
-   device->is_perf_cntr_selectable &= (device->info->chip <= 7);
+   /* EXPERIMENTAL: allow perf counter selection on gen8+.
+    *
+    * Original code:
+    *   device->is_perf_cntr_selectable &= (device->info->chip <= 7);
+    *
+    * Mesa disables this because gen8+ should use kernel UAPI for perfcntr
+    * management. We temporarily bypass this gate to test Turnip/KGSL behavior.
+    */
 
    return VK_SUCCESS;
 
