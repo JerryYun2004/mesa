@@ -375,6 +375,15 @@ tu_CreateQueryPool(VkDevice _device,
          perf_query->data[i].cid = cid;
          perf_query->data[i].app_idx = i;
 
+         fprintf(stderr,
+                 "JERRY_RAW_CREATE: requested_counter_index=%u app_idx=%u gid=%u cid=%u group=%s countable=%s\\n",
+                 perf_query_info->pCounterIndices[i],
+                 i,
+                 gid,
+                 cid,
+                 perf_query->perf_group[gid].name,
+                 perf_query->perf_group[gid].countables[cid].name);
+
          const struct fd_perfcntr_group *group = &perf_query->perf_group[gid];
          uint32_t reserved_counters = perfcntr_reserved_counters(group);
          uint32_t available_counters = perfcntr_available_counters(group);
@@ -1220,6 +1229,7 @@ emit_perfcntrs_pass_start(bool has_pred_bit, struct tu_cs *cs, uint32_t pass)
                        CP_COND_REG_EXEC_0_PRED_BIT(TU_PREDICATE_PERFCNTRS) : 0));
 }
 
+
 template <chip CHIP>
 static void
 emit_begin_perf_query_raw(struct tu_cmd_buffer *cmdbuf,
@@ -1228,9 +1238,59 @@ emit_begin_perf_query_raw(struct tu_cmd_buffer *cmdbuf,
 {
    struct tu_cs *cs = cmdbuf->state.pass ? &cmdbuf->draw_cs : &cmdbuf->cs;
    struct tu_perf_query_raw *perf_query = &pool->perf_query.raw;
+
    uint32_t last_pass = ~0;
    bool has_pred_bit =
       cmdbuf->device->physical_device->info->props.has_pred_bit;
+
+   fprintf(stderr,
+           "JERRY_RAW_BEGIN: query=%u counter_count=%u group_count=%u has_pred_bit=%d in_renderpass=%d\\n",
+           query,
+           perf_query->counter_index_count,
+           perf_query->perf_group_count,
+           (int)has_pred_bit,
+           cmdbuf->state.pass ? 1 : 0);
+
+   if (TU_DEBUG(PERFCRAW)) {
+      fprintf(stderr,
+              "JERRY_RAW_BEGIN_SELECT_ONLY: query=%u counter_count=%u group_count=%u\\n",
+              query,
+              perf_query->counter_index_count,
+              perf_query->perf_group_count);
+
+      emit_counter_barrier<CHIP>(cs);
+
+      for (uint32_t i = 0; i < perf_query->counter_index_count; i++) {
+         struct tu_perf_query_raw_data *data = &perf_query->data[i];
+
+         const struct fd_perfcntr_counter *counter =
+               &perf_query->perf_group[data->gid].counters[data->cntr_reg];
+         const struct fd_perfcntr_countable *countable =
+               &perf_query->perf_group[data->gid].countables[data->cid];
+
+         fprintf(stderr,
+                 "JERRY_RAW_SELECT_ONLY[%u]: gid=%u cid=%u cntr_reg=%u group=%s countable=%s select_reg=0x%x selector=0x%x counter_lo=0x%x\\n",
+                 i,
+                 data->gid,
+                 data->cid,
+                 data->cntr_reg,
+                 perf_query->perf_group[data->gid].name,
+                 perf_query->perf_group[data->gid].countables[data->cid].name,
+                 counter->select_reg,
+                 countable->selector,
+                 counter->counter_reg_lo);
+
+         tu_cs_emit_pkt4(cs, counter->select_reg, 1);
+         tu_cs_emit(cs, countable->selector);
+      }
+
+      emit_counter_barrier<CHIP>(cs);
+      return;
+   }
+
+
+
+
 
    if (cmdbuf->state.pass && !has_pred_bit) {
       cmdbuf->state.rp.draw_cs_writes_to_cond_pred = true;
@@ -1726,12 +1786,49 @@ emit_end_perf_query_raw(struct tu_cmd_buffer *cmdbuf,
    struct tu_cs *cs = cmdbuf->state.pass ? &cmdbuf->draw_cs : &cmdbuf->cs;
    struct tu_perf_query_raw *perf_query = &pool->perf_query.raw;
    uint64_t available_iova = query_available_iova(pool, query);
+
    uint64_t end_iova;
    uint64_t begin_iova;
    uint64_t result_iova;
    uint32_t last_pass = ~0;
    bool has_pred_bit =
       cmdbuf->device->physical_device->info->props.has_pred_bit;
+
+   fprintf(stderr,
+           "JERRY_RAW_END: query=%u counter_count=%u group_count=%u has_pred_bit=%d in_renderpass=%d available_iova=0x%llx\\n",
+           query,
+           perf_query->counter_index_count,
+           perf_query->perf_group_count,
+           (int)has_pred_bit,
+           cmdbuf->state.pass ? 1 : 0,
+           (unsigned long long)available_iova);
+
+   if (TU_DEBUG(PERFCRAW)) {
+      uint64_t result_iova =
+         query_result_iova(pool, query, struct perfcntr_query_slot, 0);
+
+      fprintf(stderr,
+              "JERRY_RAW_END_SELECT_ONLY: query=%u result_iova=0x%llx available_iova=0x%llx\\n",
+              query,
+              (unsigned long long)result_iova,
+              (unsigned long long)available_iova);
+
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+      tu_cs_emit_qw(cs, result_iova);
+      tu_cs_emit_qw(cs, 0x87654321ull);
+
+      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+      tu_cs_emit_qw(cs, available_iova);
+      tu_cs_emit_qw(cs, 0x1);
+
+      return;
+   }
+
+
+
+
 
    /* Wait for the profiled work to finish so that collected counter values
     * are as accurate as possible.
@@ -1807,6 +1904,11 @@ emit_end_perf_query_raw(struct tu_cmd_buffer *cmdbuf,
 
    if (cmdbuf->state.pass)
       cs = &cmdbuf->draw_epilogue_cs;
+
+   fprintf(stderr,
+           "JERRY_RAW_END_AVAILABLE_WRITE: query=%u available_iova=0x%llx\\n",
+           query,
+           (unsigned long long)available_iova);
 
    /* Set the availability to 1 */
    tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
@@ -2228,10 +2330,45 @@ tu_EnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(
    VK_OUTARRAY_MAKE_TYPED(VkPerformanceCounterDescriptionKHR, out_desc,
                           pCounterDescriptions, &desc_count);
 
+   fprintf(stderr,
+           "JERRY_PERF_ENUM_ENTER: queue=%u pCounters=%p pDesc=%p initial_pCounterCount=%u TU_DEBUG_PERFCRAW=%d TU_DEBUG_PERFC=%d chip=%u gpu_id=%u selectable=%d\\n",
+           queueFamilyIndex,
+           (void *)pCounters,
+           (void *)pCounterDescriptions,
+           pCounterCount ? *pCounterCount : 0,
+           (int)TU_DEBUG(PERFCRAW),
+           (int)TU_DEBUG(PERFC),
+           phydev->info->chip,
+           phydev->dev_id.gpu_id,
+           phydev->is_perf_cntr_selectable);
+
    if (TU_DEBUG(PERFCRAW)) {
-      uint32_t group_count;
+      uint32_t group_count = 0;
       const struct fd_perfcntr_group *group =
             fd_perfcntrs(&phydev->dev_id, &group_count);
+
+      fprintf(stderr,
+              "JERRY_PERF_ENUM_RAW: group_ptr=%p group_count=%u\\n",
+              (void *)group,
+              group_count);
+
+      if (group) {
+         for (uint32_t gi = 0; gi < group_count; gi++) {
+            fprintf(stderr,
+                    "JERRY_PERF_GROUP[%u]: name=%s num_countables=%u\\n",
+                    gi,
+                    group[gi].name ? group[gi].name : "(null)",
+                    group[gi].num_countables);
+
+            for (uint32_t cj = 0; cj < group[gi].num_countables && cj < 8; cj++) {
+               fprintf(stderr,
+                       "JERRY_PERF_COUNTABLE[%u][%u]: %s\\n",
+                       gi,
+                       cj,
+                       group[gi].countables[cj].name ? group[gi].countables[cj].name : "(null)");
+            }
+         }
+      }
 
       for (int i = 0; i < group_count; i++) {
          for (int j = 0; j < group[i].num_countables; j++) {
